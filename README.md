@@ -1,4 +1,3 @@
 # Preset Creator
 
-# TODO
-- Check for VRCFury Toggles
+idk what im doing tbh

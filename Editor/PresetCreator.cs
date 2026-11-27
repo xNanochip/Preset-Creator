@@ -28,6 +28,13 @@ namespace AwAVR.PresetCreator
 
     public class PresetCreator : EditorWindow
     {
+        private sealed class PresetSelectionEntry
+        {
+            public string Name;
+            public bool IsSaveable;
+            public AnimatorState DefinedState;
+        }
+
         #region Variables
 
         private static string _windowTitle = "Preset Creator";
@@ -40,7 +47,9 @@ namespace AwAVR.PresetCreator
         private ChildAnimatorState[] _presets = { };
         private List<Preset> _presetsParameters = new List<Preset>();
         private string _newPresetName = "";
+        private string _newSaveablePresetName = "";
         private bool _addNewPreset = false;
+        private bool _newPresetIsSaveable = false;
         private bool _renamePreset = false;
         private bool _writeDefaults = true;
         private const float ParameterTypeColumnWidth = 70f;
@@ -50,8 +59,11 @@ namespace AwAVR.PresetCreator
         private float _presetListHeight = 180f;
         private float _unconfiguredToggleListHeight = 100f;
         private int _selectedPresetIndex = 0;
-        private int _lastSelectedPresetIndex = -1;
+        private bool _selectedIsSaveablePreset;
+        private string _selectedSaveablePresetName = "";
         private readonly HashSet<string> _selectedParametersToAdd = new HashSet<string>();
+        private readonly HashSet<string> _saveablePresetParameters = new HashSet<string>();
+        private readonly HashSet<string> _loadedSaveablePresetParameters = new HashSet<string>();
         private static GUIStyle _listTitleStyle;
 
         #endregion
@@ -128,31 +140,33 @@ namespace AwAVR.PresetCreator
 
             // Get presets
             _presets = _presetsLayer.stateMachine.states;
-            if (_presets.Length == 1)
-            {
+            var hasPresets = _presets.Length > 1 || CustomSavePresetAnimator.GetPresetNames(_fx).Count > 0;
+            if (!hasPresets)
                 EditorGUILayout.HelpBox("No presets found.", MessageType.Info);
-                AddPreset();
-                return;
-            }
-
-            // Preset selection
-            PresetSelection();
+            else
+                PresetSelection();
 
             // New preset
             if (_addNewPreset)
             {
                 AddPreset();
-                if (GUILayout.Button("Cancel"))
-                {
-                    _addNewPreset = false;
-                    UpdatePresetsList();
-                }
-
                 return;
             }
 
             // New/Update preset buttons
             ShowEditButtons();
+
+            if (_selectedIsSaveablePreset)
+            {
+                DrawSaveablePresetParameterSelection();
+                if (_renamePreset)
+                {
+                    ShowSaveablePresetRenameGUI();
+                    return;
+                }
+                DrawSaveablePresets();
+                return;
+            }
 
             // Rename Preset Shiz
             if (_renamePreset)
@@ -181,29 +195,89 @@ namespace AwAVR.PresetCreator
 
         private void PresetSelection()
         {
+            var entries = new List<PresetSelectionEntry>();
+            foreach (var child in _presets)
+            {
+                if (child.state == null || child.state.name == "Idle")
+                    continue;
+
+                entries.Add(new PresetSelectionEntry
+                {
+                    Name = child.state.name,
+                    DefinedState = child.state
+                });
+            }
+            entries.AddRange(CustomSavePresetAnimator.GetPresetNames(_fx).Select(name =>
+                new PresetSelectionEntry { Name = name, IsSaveable = true }));
+            if (entries.Count == 0)
+                return;
+
+            var selectedIndex = entries.FindIndex(entry =>
+                _selectedIsSaveablePreset
+                    ? entry.IsSaveable && entry.Name == _selectedSaveablePresetName
+                    : !entry.IsSaveable && entry.DefinedState == _currentPreset);
+            if (selectedIndex < 0)
+            {
+                selectedIndex = 0;
+                SelectPresetEntry(entries[selectedIndex]);
+            }
+
             using (new GUILayout.HorizontalScope())
             {
-                var presetNames = _presets.Select(p => p.state.name).Where(name => name != "Idle").ToArray();
-                _selectedPresetIndex = EditorGUILayout.Popup("Preset", _selectedPresetIndex, presetNames);
-
-                if (_selectedPresetIndex != _lastSelectedPresetIndex)
+                var options = entries.Select(entry =>
+                    entry.IsSaveable ? $"Saveable: {entry.Name}" : $"Defined: {entry.Name}").ToArray();
+                var newSelectedIndex = EditorGUILayout.Popup("Preset", selectedIndex, options);
+                if (newSelectedIndex != selectedIndex)
                 {
-                    // Check if there are unsaved changes
-                    if (_presetsParameters.Any(p => p.Modified))
+                    if (HasUnsavedPresetChanges() &&
+                        !EditorUtility.DisplayDialog("Unsaved Changes",
+                            "You have unsaved changes in the current preset. Do you want to continue without saving?",
+                            "Discard Changes", "Cancel"))
                     {
-                        if (!EditorUtility.DisplayDialog("Unsaved Changes",
-                                "You have unsaved changes in the current preset. Do you want to continue without saving?",
-                                "Discard Changes", "Cancel"))
-                        {
-                            _selectedPresetIndex = _lastSelectedPresetIndex;
-                            return;
-                        }
+                        newSelectedIndex = selectedIndex;
+                        Repaint();
                     }
-
-                    UpdatePresetsList();
+                    else
+                        SelectPresetEntry(entries[newSelectedIndex]);
                 }
 
-                ShowWriteDefaultsToggle();
+                if (!_selectedIsSaveablePreset)
+                    ShowWriteDefaultsToggle();
+            }
+        }
+
+        private bool HasUnsavedPresetChanges()
+        {
+            return _selectedIsSaveablePreset
+                ? !_saveablePresetParameters.SetEquals(_loadedSaveablePresetParameters)
+                : _presetsParameters.Any(parameter => parameter.Modified);
+        }
+
+        private void SelectPresetEntry(PresetSelectionEntry entry)
+        {
+            if (entry.IsSaveable)
+            {
+                _selectedIsSaveablePreset = true;
+                _selectedSaveablePresetName = entry.Name;
+                LoadSaveablePresetParameters(entry.Name);
+                return;
+            }
+
+            _selectedIsSaveablePreset = false;
+            _selectedSaveablePresetName = "";
+            _selectedPresetIndex = Array.FindIndex(_presets, child => child.state == entry.DefinedState) - 1;
+            UpdatePresetsList();
+            _loadedSaveablePresetParameters.Clear();
+        }
+
+        private void LoadSaveablePresetParameters(string presetName)
+        {
+            _saveablePresetParameters.Clear();
+            _loadedSaveablePresetParameters.Clear();
+            foreach (var parameterName in CustomSavePresetAnimator.GetSourceParameterNames(_fx, presetName))
+            {
+                _saveablePresetParameters.Add(parameterName);
+                _loadedSaveablePresetParameters.Add(parameterName);
             }
         }
 
@@ -212,32 +286,58 @@ namespace AwAVR.PresetCreator
             using (new GUILayout.HorizontalScope())
             {
                 var style = new GUIStyle(GUI.skin.button);
-                // style.imagePosition = ImagePosition.ImageOnly;
 
-                if (GUILayout.Button(new GUIContent("New Preset", EditorGUIUtility.IconContent("d_Toolbar Plus").image),
+                if (GUILayout.Button(new GUIContent("New Defined Preset",
+                        EditorGUIUtility.IconContent("d_Toolbar Plus").image),
                         style))
-                    NewPreset();
+                    NewPreset(false);
 
-                if (GUILayout.Button(new GUIContent("Delete Preset", EditorGUIUtility.IconContent("d_Toolbar Minus").image),
+                if (GUILayout.Button(new GUIContent("New Saveable Preset",
+                        EditorGUIUtility.IconContent("d_Toolbar Plus").image),
                         style))
+                    NewPreset(true);
+            }
+
+            var hasSelectedPreset = _selectedIsSaveablePreset || _currentPreset != null;
+            using (new EditorGUI.DisabledGroupScope(!hasSelectedPreset))
+            using (new GUILayout.HorizontalScope())
+            {
+                var style = new GUIStyle(GUI.skin.button);
+
+                if (GUILayout.Button(new GUIContent("Delete Preset",
+                        EditorGUIUtility.IconContent("d_Toolbar Minus").image), style))
                     DeletePreset();
 
-                if (GUILayout.Button(new GUIContent("Rename Preset", EditorGUIUtility.IconContent("d_editicon.sml").image),
-                        style))
+                if (GUILayout.Button(new GUIContent("Rename Preset",
+                        EditorGUIUtility.IconContent("d_editicon.sml").image), style))
                     RenamePreset();
 
-                if (GUILayout.Button(
-                    new GUIContent("Copy Preset", EditorGUIUtility.IconContent("TreeEditor.Duplicate").image),
-                    style))
+                if (GUILayout.Button(new GUIContent("Copy Preset",
+                        EditorGUIUtility.IconContent("TreeEditor.Duplicate").image), style))
                     ShowCopyParamsMenu();
 
-                if (GUILayout.Button(new GUIContent("Update Preset", EditorGUIUtility.IconContent("Refresh").image), style))
+                if (_selectedIsSaveablePreset)
+                {
+                    if (GUILayout.Button(new GUIContent("Update Preset",
+                            EditorGUIUtility.IconContent("Refresh").image), style))
+                        UpdateSaveablePresetParameters();
+                }
+                else if (GUILayout.Button(new GUIContent("Update Preset",
+                             EditorGUIUtility.IconContent("Refresh").image), style))
+                {
                     UpdatePreset();
+                }
             }
         }
 
         private void ShowCopyParamsMenu()
         {
+            if (_selectedIsSaveablePreset)
+            {
+                ShowCopyParamsMenuForSaveablePreset();
+                return;
+            }
+
             var menu = new GenericMenu();
             foreach (var preset in _presets)
             {
@@ -249,6 +349,287 @@ namespace AwAVR.PresetCreator
             }
 
             menu.ShowAsContext();
+        }
+
+        private void ShowCopyParamsMenuForSaveablePreset()
+        {
+            var menu = new GenericMenu();
+            var itemCount = 0;
+            foreach (var child in _presets)
+            {
+                var sourcePreset = child.state;
+                if (!sourcePreset || sourcePreset.name == "Idle")
+                    continue;
+
+                var sourceDriver = sourcePreset.behaviours.OfType<VRCAvatarParameterDriver>().FirstOrDefault();
+                if (sourceDriver == null)
+                    continue;
+
+                var sourceNames = sourceDriver.parameters
+                    .Where(parameter => !parameter.name.StartsWith("Presets/") &&
+                                        !parameter.name.StartsWith("Blend/") &&
+                                        !parameter.name.StartsWith("SA/"))
+                    .Select(parameter => parameter.name)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+                if (sourceNames.Count == 0)
+                    continue;
+
+                menu.AddItem(new GUIContent($"Defined/{sourcePreset.name}"), false,
+                    () => CopyParametersToSaveablePreset(sourceNames, sourcePreset.name));
+                itemCount++;
+            }
+
+            foreach (var sourceName in CustomSavePresetAnimator.GetPresetNames(_fx))
+            {
+                if (sourceName == _selectedSaveablePresetName)
+                    continue;
+
+                var sourceNames = CustomSavePresetAnimator.GetSourceParameterNames(_fx, sourceName);
+                menu.AddItem(new GUIContent($"Saveable/{sourceName}"), false,
+                    () => CopyParametersToSaveablePreset(sourceNames, sourceName));
+                itemCount++;
+            }
+
+            if (itemCount == 0)
+                menu.AddDisabledItem(new GUIContent("No other presets"));
+
+            menu.ShowAsContext();
+        }
+
+        private void CopyParametersToSaveablePreset(IEnumerable<string> sourceNames, string sourcePresetName)
+        {
+            var confirmationMessage =
+                $"Copying parameters from \"{sourcePresetName}\" will replace the parameters assigned to \"{_selectedSaveablePresetName}\".";
+            if (HasUnsavedPresetChanges())
+                confirmationMessage += "\n\nUnsaved parameter selections will also be discarded.";
+
+            if (!EditorUtility.DisplayDialog("Overwrite Saveable Preset Parameters", confirmationMessage,
+                    "Copy Parameters", "Cancel"))
+                return;
+
+            _saveablePresetParameters.Clear();
+            _saveablePresetParameters.UnionWith(sourceNames);
+            UpdateSaveablePresetParameters();
+        }
+
+        private void DrawSaveablePresets()
+        {
+            DrawListTitle("Custom Save Presets");
+
+            var saveablePresetNames = CustomSavePresetAnimator.GetPresetNames(_fx);
+            if (saveablePresetNames.Count == 0)
+            {
+                EditorGUILayout.HelpBox("No saveable presets have been created yet.", MessageType.Info);
+                return;
+            }
+
+            EditorGUILayout.HelpBox("Each action button copies its control parameter path for use in an Expressions Menu.",
+                MessageType.None);
+            foreach (var presetName in saveablePresetNames)
+            {
+                using (new EditorGUILayout.HorizontalScope(EditorStyles.helpBox))
+                {
+                    GUILayout.Label(presetName, GUILayout.ExpandWidth(true));
+                    DrawSaveablePresetActionButton(presetName, "Save");
+                    DrawSaveablePresetActionButton(presetName, "Load");
+                    DrawSaveablePresetActionButton(presetName, "Reset");
+                }
+            }
+        }
+
+        private void DrawSaveablePresetParameterSelection()
+        {
+            var parameters = GetPresetParameters()
+                .Where(parameter => !parameter.name.StartsWith("Presets/") &&
+                                    !parameter.name.StartsWith("Blend/"))
+                .ToList();
+            var availableNames = new HashSet<string>(parameters.Select(parameter => parameter.name));
+            _saveablePresetParameters.RemoveWhere(parameterName => !availableNames.Contains(parameterName));
+
+            var toggles = GetVRCFuryToggles();
+            var togglesByParameter = new Dictionary<string, VRCFuryToggleInfo>();
+            foreach (var toggle in toggles)
+            {
+                var parameterName = GetToggleParameterName(toggle.Model.GetType(), toggle.Model);
+                if (!string.IsNullOrWhiteSpace(parameterName) && !togglesByParameter.ContainsKey(parameterName))
+                    togglesByParameter.Add(parameterName, toggle);
+            }
+
+            var unconfiguredToggles = toggles
+                .Where(toggle => string.IsNullOrWhiteSpace(
+                    GetToggleParameterName(toggle.Model.GetType(), toggle.Model)))
+                .ToList();
+
+            DrawListTitle("Found Parameters");
+            DrawFoundParameterListHeader();
+            _foundScrollPos = GUILayout.BeginScrollView(_foundScrollPos,
+                GUILayout.Height(Mathf.Clamp(position.height * 0.25f, 80f, 180f)));
+            var rowIndex = 0;
+            foreach (var parameter in parameters)
+            {
+                var previousBackgroundColor = GUI.backgroundColor;
+                GUI.backgroundColor = GetAlternatingParameterRowColor(rowIndex++);
+                GUILayout.BeginHorizontal(EditorStyles.helpBox);
+
+                var isSelected = _saveablePresetParameters.Contains(parameter.name);
+                var selected = EditorGUILayout.Toggle(isSelected, GUILayout.Width(60f));
+                if (selected)
+                    _saveablePresetParameters.Add(parameter.name);
+                else
+                    _saveablePresetParameters.Remove(parameter.name);
+
+                GUILayout.Label(parameter.name, GUILayout.ExpandWidth(true));
+                GUILayout.Label(parameter.valueType.ToString(), GUILayout.Width(ParameterTypeColumnWidth));
+                var sourceLabel = GetFoundFromLabel(parameter.name, togglesByParameter.ContainsKey(parameter.name),
+                    togglesByParameter);
+                if (GUILayout.Button(sourceLabel, GUILayout.Width(110f)))
+                    InspectParameterSource(parameter.name, togglesByParameter.ContainsKey(parameter.name));
+
+                GUILayout.EndHorizontal();
+                GUI.backgroundColor = previousBackgroundColor;
+            }
+            GUILayout.EndScrollView();
+
+            GUILayout.Label($"{_saveablePresetParameters.Count} selected", EditorStyles.miniLabel);
+
+            if (unconfiguredToggles.Count == 0)
+                return;
+
+            DrawListTitle("VRCFury Toggles Without Global Parameters");
+            EditorGUILayout.HelpBox(
+                "Create a global parameter for a toggle before selecting it as a saveable preset parameter.",
+                MessageType.Info);
+            _unconfiguredToggleScrollPos = GUILayout.BeginScrollView(_unconfiguredToggleScrollPos,
+                GUILayout.Height(Mathf.Clamp(position.height * 0.2f, 60f, 140f)));
+            rowIndex = 0;
+            foreach (var toggle in unconfiguredToggles)
+            {
+                var previousBackgroundColor = GUI.backgroundColor;
+                GUI.backgroundColor = GetAlternatingParameterRowColor(rowIndex++);
+                GUILayout.BeginHorizontal(EditorStyles.helpBox);
+                if (GUILayout.Button("Create Global Parameter", GUILayout.Width(160f)))
+                    CreateGlobalParameter(toggle);
+                GUILayout.Label(toggle.Name, GUILayout.ExpandWidth(true));
+                GUILayout.Label(GetToggleParameterType(toggle.Model.GetType(), toggle.Model).ToString(),
+                    GUILayout.Width(ParameterTypeColumnWidth));
+                if (GUILayout.Button(toggle.Component.gameObject.name, GUILayout.Width(110f)))
+                    InspectObject(toggle.Component.gameObject);
+                GUILayout.EndHorizontal();
+                GUI.backgroundColor = previousBackgroundColor;
+            }
+            GUILayout.EndScrollView();
+        }
+
+        private static void DrawSaveablePresetActionButton(string presetName, string action)
+        {
+            if (GUILayout.Button(action, GUILayout.Width(60f)))
+                EditorGUIUtility.systemCopyBuffer =
+                    CustomSavePresetAnimator.GetActionParameterName(presetName, action);
+        }
+
+        private bool CreateSaveablePreset(string presetName)
+        {
+            var availableParameters = GetPresetParameters()
+                .Where(parameter => !parameter.name.StartsWith("Presets/") &&
+                                    !parameter.name.StartsWith("Blend/"))
+                .ToList();
+            var sourceParameters = availableParameters
+                .Where(parameter => _saveablePresetParameters.Contains(parameter.name))
+                .Select(parameter => parameter.name)
+                .ToList();
+            var sourceTypes = new Dictionary<string, VRCExpressionParameters.ValueType>();
+            foreach (var parameter in availableParameters)
+            {
+                if (!sourceTypes.ContainsKey(parameter.name))
+                    sourceTypes.Add(parameter.name, parameter.valueType);
+            }
+
+            var error = CustomSavePresetAnimator.GetValidationError(_fx, _vrcParams, presetName,
+                sourceParameters, sourceTypes);
+            if (error != null)
+            {
+                EditorUtility.DisplayDialog("Unable to Create Saveable Preset", error, "OK");
+                return false;
+            }
+
+            CustomSavePresetAnimator.Create(_fx, _vrcParams, presetName, sourceParameters, sourceTypes);
+            _selectedIsSaveablePreset = true;
+            _selectedSaveablePresetName = presetName.Trim();
+            LoadSaveablePresetParameters(_selectedSaveablePresetName);
+            _addNewPreset = false;
+            _newPresetIsSaveable = false;
+            return true;
+        }
+
+        private void UpdateSaveablePresetParameters()
+        {
+            var availableParameters = GetPresetParameters()
+                .Where(parameter => !parameter.name.StartsWith("Presets/") &&
+                                    !parameter.name.StartsWith("Blend/"))
+                .ToList();
+            var sourceParameters = availableParameters
+                .Where(parameter => _saveablePresetParameters.Contains(parameter.name))
+                .Select(parameter => parameter.name)
+                .ToList();
+            var sourceTypes = new Dictionary<string, VRCExpressionParameters.ValueType>();
+            foreach (var parameter in availableParameters)
+            {
+                if (!sourceTypes.ContainsKey(parameter.name))
+                    sourceTypes.Add(parameter.name, parameter.valueType);
+            }
+
+            var error = CustomSavePresetAnimator.GetUpdateValidationError(_fx, _vrcParams,
+                _selectedSaveablePresetName, sourceParameters, sourceTypes);
+            if (error != null)
+            {
+                EditorUtility.DisplayDialog("Unable to Update Saveable Preset", error, "OK");
+                return;
+            }
+
+            CustomSavePresetAnimator.Update(_fx, _vrcParams, _selectedSaveablePresetName, sourceParameters,
+                sourceTypes);
+            _loadedSaveablePresetParameters.Clear();
+            _loadedSaveablePresetParameters.UnionWith(_saveablePresetParameters);
+        }
+
+        private void ShowSaveablePresetRenameGUI()
+        {
+            using (new GUILayout.VerticalScope())
+            {
+                using (new EditorGUI.DisabledGroupScope(true))
+                    EditorGUILayout.TextField("Old Name", _selectedSaveablePresetName);
+
+                _newSaveablePresetName = EditorGUILayout.TextField("New Name", _newSaveablePresetName);
+                if (GUILayout.Button("Rename"))
+                {
+                    var error = CustomSavePresetAnimator.GetRenameValidationError(_fx, _vrcParams,
+                        _selectedSaveablePresetName, _newSaveablePresetName);
+                    if (error != null)
+                    {
+                        EditorUtility.DisplayDialog("Unable to Rename Saveable Preset", error, "OK");
+                        return;
+                    }
+
+                    if (EditorUtility.DisplayDialog("Rename Saveable Preset",
+                            $"Rename \"{_selectedSaveablePresetName}\" to \"{_newSaveablePresetName.Trim()}\"? " +
+                            "Update Expressions Menu controls that use its old parameter paths. The old saved values will not carry over.",
+                            "Rename", "Cancel"))
+                    {
+                        CustomSavePresetAnimator.Rename(_fx, _vrcParams, _selectedSaveablePresetName,
+                            _newSaveablePresetName.Trim());
+                        _selectedSaveablePresetName = _newSaveablePresetName.Trim();
+                        _renamePreset = false;
+                        _newSaveablePresetName = "";
+                    }
+                }
+
+                if (GUILayout.Button("Cancel"))
+                {
+                    _renamePreset = false;
+                    _newSaveablePresetName = "";
+                }
+            }
         }
 
         private void ShowRenameGUI()
@@ -353,7 +734,6 @@ namespace AwAVR.PresetCreator
                 );
                 _presetsParameters.Add(presetParameter);
 
-                _lastSelectedPresetIndex = _selectedPresetIndex;
             }
         }
 
@@ -402,147 +782,154 @@ namespace AwAVR.PresetCreator
             _newPresetName = EditorGUILayout.TextField(_newPresetName);
             EditorGUILayout.EndHorizontal();
 
-            if (GUILayout.Button("Add Preset", GUILayout.ExpandWidth(true)))
+            if (_newPresetIsSaveable)
             {
-                var emptyClip = AssetDatabase.LoadAssetAtPath<AnimationClip>(Path.Combine(
-                    Path.GetDirectoryName(AssetDatabase.GetAssetPath(MonoScript.FromScriptableObject(this))),
-                    "Empty Clip.anim"));
-                if (emptyClip == null)
-                {
-                    Debug.LogError("Can't find 'Empty Clip' animation!");
-                    return;
-                }
+                EditorGUILayout.HelpBox(
+                    "Select the parameters this saveable preset should capture. VRCFury toggles need a global parameter first.",
+                    MessageType.Info);
 
-                // Undo
-                Undo.RecordObject(_fx, $"Add Preset: {_newPresetName}");
-
-                // add animation state
-                var newPreset = _presetsLayer.stateMachine.AddState(_newPresetName);
-                newPreset.motion = emptyClip;
-                newPreset.writeDefaultValues = _writeDefaults;
-                var parameterDriver = newPreset.AddStateMachineBehaviour<VRCAvatarParameterDriver>();
-                parameterDriver.localOnly = true;
-
-                // add parameters to vrc params
-                string paramName = "Presets/" + _newPresetName;
-                bool paramExists = false;
-
-                foreach (var vrcParam in _vrcParams.parameters)
-                {
-                    if (vrcParam.name == _newPresetName)
-                    {
-                        paramExists = true;
-                        break;
-                    }
-                }
-
-                if (!paramExists)
-                {
-                    var newVRCParam = new VRCExpressionParameters.Parameter
-                    {
-                        name = paramName,
-                        valueType = VRCExpressionParameters.ValueType.Bool,
-                        defaultValue = 0.0f,
-                        saved = false,
-                        networkSynced = false
-                    };
-
-                    List<VRCExpressionParameters.Parameter> newParamsList =
-                        new List<VRCExpressionParameters.Parameter>();
-
-                    foreach (var param in _vrcParams.parameters)
-                    {
-                        newParamsList.Add(param);
-                    }
-
-                    newParamsList.Add(newVRCParam);
-                    _vrcParams.parameters = newParamsList.ToArray();
-
-                    Core.Cleany(_vrcParams);
-                }
-
-                // add parameter to fx params
-                paramExists = false;
-                foreach (var fxParam in _fx.parameters)
-                {
-                    if (fxParam.name == paramName)
-                    {
-                        paramExists = true;
-                        break;
-                    }
-                }
-
-                if (!paramExists)
-                {
-                    var newFXParam = new AnimatorControllerParameter();
-                    newFXParam.type = AnimatorControllerParameterType.Bool;
-                    newFXParam.name = paramName;
-                    newFXParam.defaultBool = false;
-
-                    _fx.AddParameter(newFXParam);
-                }
-
-                // Create transitions
-                var idleState = _presetsLayer.stateMachine.states
-                    .FirstOrDefault(state => state.state.name == "Idle")
-                    .state;
-                if (idleState == null)
-                {
-                    Debug.LogError("Can't find 'Idle' state!");
-                    Core.Cleany(_fx);
-                    return;
-                }
-
-                var newPresetState = _presetsLayer.stateMachine.states
-                    .FirstOrDefault(state => state.state.name == _newPresetName).state;
-                if (newPresetState == null)
-                {
-                    Debug.LogError("Can't find '" + _newPresetName + "' state!");
-                    Core.Cleany(_fx);
-                    return;
-                }
-
-                var idleStateTransition = idleState.AddTransition(newPresetState);
-                idleStateTransition.conditions = new[]
-                {
-                    new AnimatorCondition
-                    {
-                        mode = AnimatorConditionMode.If,
-                        parameter = paramName
-                    }
-                };
-                idleStateTransition.exitTime = 0f;
-                idleStateTransition.hasExitTime = false;
-                idleStateTransition.hasFixedDuration = true;
-                idleStateTransition.duration = 0f;
-                idleStateTransition.offset = 0f;
-                idleStateTransition.interruptionSource = TransitionInterruptionSource.None;
-
-                var newPresetTransition = newPresetState.AddExitTransition();
-                newPresetTransition.conditions = new[]
-                {
-                    new AnimatorCondition
-                    {
-                        mode = AnimatorConditionMode.IfNot,
-                        parameter = paramName
-                    }
-                };
-                newPresetTransition.exitTime = 0f;
-                newPresetTransition.hasExitTime = false;
-                newPresetTransition.hasFixedDuration = true;
-                newPresetTransition.duration = 0f;
-                newPresetTransition.offset = 0f;
-                newPresetTransition.interruptionSource = TransitionInterruptionSource.None;
-
-                _newPresetName = "";
-                _addNewPreset = false;
-                _currentPreset = newPresetState;
-                _presetsParameters.Clear();
-                _presets = _presetsLayer.stateMachine.states;
-                _selectedPresetIndex = Array.FindIndex(_presets, state => state.state == newPresetState) - 1;
-                UpdatePreset();
-                Core.Cleany(_fx);
+                DrawSaveablePresetParameterSelection();
+                DrawSaveablePresets();
             }
+
+            if (GUILayout.Button(_newPresetIsSaveable ? "Create Saveable Preset" : "Create Defined Preset",
+                    GUILayout.ExpandWidth(true)))
+            {
+                if (_newPresetIsSaveable)
+                {
+                    if (CreateSaveablePreset(_newPresetName))
+                        _newPresetName = "";
+                }
+                else
+                {
+                    AddDefinedPreset();
+                }
+            }
+
+            if (_addNewPreset && GUILayout.Button("Cancel"))
+            {
+                _addNewPreset = false;
+                _newPresetIsSaveable = false;
+                _newPresetName = "";
+                _saveablePresetParameters.Clear();
+                if (_selectedIsSaveablePreset)
+                    LoadSaveablePresetParameters(_selectedSaveablePresetName);
+                else if (_selectedPresetIndex >= 0 && _selectedPresetIndex + 1 < _presets.Length)
+                    UpdatePresetsList();
+            }
+        }
+
+        private void AddDefinedPreset()
+        {
+            var emptyClip = AssetDatabase.LoadAssetAtPath<AnimationClip>(Path.Combine(
+                Path.GetDirectoryName(AssetDatabase.GetAssetPath(MonoScript.FromScriptableObject(this))),
+                "Empty Clip.anim"));
+            if (emptyClip == null)
+            {
+                Debug.LogError("Can't find 'Empty Clip' animation!");
+                return;
+            }
+
+            Undo.RecordObject(_fx, $"Add Preset: {_newPresetName}");
+
+            var newPreset = _presetsLayer.stateMachine.AddState(_newPresetName);
+            newPreset.motion = emptyClip;
+            newPreset.writeDefaultValues = _writeDefaults;
+            var parameterDriver = newPreset.AddStateMachineBehaviour<VRCAvatarParameterDriver>();
+            parameterDriver.localOnly = true;
+
+            var paramName = "Presets/" + _newPresetName;
+            var paramExists = _vrcParams.parameters.Any(parameter => parameter.name == _newPresetName);
+            if (!paramExists)
+            {
+                var newVRCParam = new VRCExpressionParameters.Parameter
+                {
+                    name = paramName,
+                    valueType = VRCExpressionParameters.ValueType.Bool,
+                    defaultValue = 0.0f,
+                    saved = false,
+                    networkSynced = false
+                };
+                _vrcParams.parameters = _vrcParams.parameters
+                    .Concat(new[] { newVRCParam })
+                    .ToArray();
+                Core.Cleany(_vrcParams);
+            }
+
+            paramExists = _fx.parameters.Any(parameter => parameter.name == paramName);
+            if (!paramExists)
+            {
+                _fx.AddParameter(new AnimatorControllerParameter
+                {
+                    type = AnimatorControllerParameterType.Bool,
+                    name = paramName,
+                    defaultBool = false
+                });
+            }
+
+            var idleState = _presetsLayer.stateMachine.states
+                .FirstOrDefault(state => state.state.name == "Idle")
+                .state;
+            if (idleState == null)
+            {
+                Debug.LogError("Can't find 'Idle' state!");
+                Core.Cleany(_fx);
+                return;
+            }
+
+            var newPresetState = _presetsLayer.stateMachine.states
+                .FirstOrDefault(state => state.state.name == _newPresetName).state;
+            if (newPresetState == null)
+            {
+                Debug.LogError("Can't find '" + _newPresetName + "' state!");
+                Core.Cleany(_fx);
+                return;
+            }
+
+            var idleStateTransition = idleState.AddTransition(newPresetState);
+            idleStateTransition.conditions = new[]
+            {
+                new AnimatorCondition
+                {
+                    mode = AnimatorConditionMode.If,
+                    parameter = paramName
+                }
+            };
+            idleStateTransition.exitTime = 0f;
+            idleStateTransition.hasExitTime = false;
+            idleStateTransition.hasFixedDuration = true;
+            idleStateTransition.duration = 0f;
+            idleStateTransition.offset = 0f;
+            idleStateTransition.interruptionSource = TransitionInterruptionSource.None;
+
+            var newPresetTransition = newPresetState.AddExitTransition();
+            newPresetTransition.conditions = new[]
+            {
+                new AnimatorCondition
+                {
+                    mode = AnimatorConditionMode.IfNot,
+                    parameter = paramName
+                }
+            };
+            newPresetTransition.exitTime = 0f;
+            newPresetTransition.hasExitTime = false;
+            newPresetTransition.hasFixedDuration = true;
+            newPresetTransition.duration = 0f;
+            newPresetTransition.offset = 0f;
+            newPresetTransition.interruptionSource = TransitionInterruptionSource.None;
+
+            _newPresetName = "";
+            _addNewPreset = false;
+            _newPresetIsSaveable = false;
+            _selectedIsSaveablePreset = false;
+            _selectedSaveablePresetName = "";
+            _loadedSaveablePresetParameters.Clear();
+            _currentPreset = newPresetState;
+            _presetsParameters.Clear();
+            _presets = _presetsLayer.stateMachine.states;
+            _selectedPresetIndex = Array.FindIndex(_presets, state => state.state == newPresetState) - 1;
+            UpdatePreset();
+            Core.Cleany(_fx);
         }
 
         private void ListParams()
@@ -907,7 +1294,9 @@ namespace AwAVR.PresetCreator
 
         private List<VRCExpressionParameters.Parameter> GetPresetParameters()
         {
-            var parameters = _vrcParams.parameters.Select(parameter => new VRCExpressionParameters.Parameter
+            var parameters = _vrcParams.parameters
+                .Where(parameter => !parameter.name.StartsWith("SA/", StringComparison.Ordinal))
+                .Select(parameter => new VRCExpressionParameters.Parameter
             {
                 name = parameter.name,
                 valueType = parameter.valueType
@@ -1021,7 +1410,10 @@ namespace AwAVR.PresetCreator
             globalParameter.stringValue = parameterName;
             serializedComponent.ApplyModifiedProperties();
             EditorUtility.SetDirty(toggle.Component);
-            UpdatePresetsList();
+            _presets = _presetsLayer.stateMachine.states;
+            if (_selectedPresetIndex >= 0 && _selectedPresetIndex + 1 < _presets.Length)
+                UpdatePresetsList();
+            Repaint();
         }
 
         private sealed class VRCFuryToggleInfo
@@ -1052,9 +1444,17 @@ namespace AwAVR.PresetCreator
             return null;
         }
 
-        private void NewPreset()
+        private void NewPreset(bool isSaveable)
         {
-            Debug.Log("New Preset");
+            if (HasUnsavedPresetChanges() &&
+                !EditorUtility.DisplayDialog("Unsaved Changes",
+                    "You have unsaved changes in the current preset. Do you want to discard them?",
+                    "Discard Changes", "Cancel"))
+                return;
+
+            _newPresetName = "";
+            _newPresetIsSaveable = isSaveable;
+            _saveablePresetParameters.Clear();
             _addNewPreset = true;
         }
 
@@ -1137,6 +1537,13 @@ namespace AwAVR.PresetCreator
 
         private void RenamePreset()
         {
+            if (_selectedIsSaveablePreset)
+            {
+                _newSaveablePresetName = _selectedSaveablePresetName;
+                _renamePreset = true;
+                return;
+            }
+
 #if PARAMETER_RENAMER_V1_1_0
             _renamePreset = true;
 #else
@@ -1148,6 +1555,13 @@ namespace AwAVR.PresetCreator
 
         private void DeletePreset()
         {
+            if (_selectedIsSaveablePreset)
+            {
+                if (DeleteSaveablePreset())
+                    GUIUtility.ExitGUI();
+                return;
+            }
+
             var presetName = GetPresetName();
             if (EditorUtility.DisplayDialog("Confirm",
                     $"Are you sure you want to delete preset \"{presetName}\"?\nThis will not remove it from any menus you made have had the preset added to.",
@@ -1194,6 +1608,23 @@ namespace AwAVR.PresetCreator
                 else
                     _currentPreset = null;
             }
+        }
+
+        private bool DeleteSaveablePreset()
+        {
+            var presetName = _selectedSaveablePresetName;
+            if (!EditorUtility.DisplayDialog("Delete Saveable Preset",
+                    $"Are you sure you want to delete \"{presetName}\"? Any Expressions Menu controls using its parameter paths will stop working.",
+                    "Delete", "Cancel"))
+                return false;
+
+            CustomSavePresetAnimator.Delete(_fx, _vrcParams, presetName);
+            _selectedIsSaveablePreset = false;
+            _selectedSaveablePresetName = "";
+            _saveablePresetParameters.Clear();
+            _loadedSaveablePresetParameters.Clear();
+            _presets = _presetsLayer.stateMachine.states;
+            return true;
         }
 
         private static void RemoveTransitionsToState(AnimatorStateMachine stateMachine, AnimatorState targetState)
